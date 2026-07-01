@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tex2docx"
+version = "0.1.0"
+description = "Convert article-style LaTeX papers to editable Word documents with Pandoc"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Adams Ceballos-Concha" }]
+keywords = ["latex", "docx", "pandoc", "converter", "academic"]
+
+[project.urls]
+Repository = "https://github.com/adamsconchallos/tex2docx"
+
+[project.scripts]
+tex2docx = "tex_to_docx:main"
+
+[tool.setuptools]
+py-modules = ["tex_to_docx"]

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.egg-info/
+.venv/
+
+# converter intermediates
+_*_flattened.tex
+_*_flattened.md
+_tex_to_docx_reference.md
