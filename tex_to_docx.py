@@ -39,7 +39,7 @@ FIGURE_RE = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{[^}]+\}")
 FOOTNOTE_RE = re.compile(r"\\footnote\{")
 TOKEN_RE = re.compile(
     r"\\appendix|\\(?P<section>section|subsection)(?P<section_star>\*)?\{(?P<title>[^}]*)\}|"
-    r"\\begin\{(?P<env>table|figure)\}|\\end\{(?P<endenv>table|figure)\}|"
+    r"\\begin\{(?P<env>table|figure|equation)\}|\\end\{(?P<endenv>table|figure|equation)\}|"
     r"\\label\{(?P<label>[^}]+)\}"
 )
 HTML_FIGURE_RE = re.compile(
@@ -583,8 +583,12 @@ def appendix_letter(index: int) -> str:
     return result or "A"
 
 
-def build_label_map(tex: str) -> dict[str, str]:
+def build_label_map(tex: str) -> tuple[dict[str, str], list[str]]:
+    """Map labels to display numbers and list every numbered-equation
+    environment's number in document order (labels are optional in LaTeX;
+    an unlabeled \\begin{equation} is still numbered)."""
     labels: dict[str, str] = {}
+    equation_numbers: list[str] = []
     appendix = False
     section = 0
     subsection = 0
@@ -635,6 +639,13 @@ def build_label_map(tex: str) -> dict[str, str]:
             prefix = appendix_letter(section) if appendix else ""
             current_env = ("figure", f"{prefix + '.' if prefix else ''}{figure}")
             continue
+        if env == "equation":
+            equation += 1
+            prefix = appendix_letter(section) if appendix else ""
+            number = f"{prefix + '.' if prefix else ''}{equation}"
+            equation_numbers.append(number)
+            current_env = ("equation", number)
+            continue
 
         if match.group("endenv"):
             current_env = None
@@ -644,14 +655,15 @@ def build_label_map(tex: str) -> dict[str, str]:
         if label:
             if current_env is not None:
                 labels[label] = current_env[1]
-            elif pending_heading is not None and label.startswith("sec:"):
+            elif pending_heading is not None and label.startswith(("sec:", "sec-")):
                 labels[label] = pending_heading
                 pending_heading = None
-            elif label.startswith("eq:"):
+            elif label.startswith(("eq:", "eq-")):
+                # Labeled math outside an equation environment (e.g. align).
                 equation += 1
                 prefix = appendix_letter(section) if appendix else ""
                 labels[label] = f"{prefix + '.' if prefix else ''}{equation}"
-    return labels
+    return labels, equation_numbers
 
 
 def resolve_crossrefs(tex: str, labels: dict[str, str]) -> str:
@@ -667,18 +679,18 @@ def resolve_crossrefs(tex: str, labels: dict[str, str]) -> str:
     return tex
 
 
-def tag_display_equations(tex: str, labels: dict[str, str]) -> str:
+def tag_display_equations(tex: str, equation_numbers: list[str]) -> str:
+    """Append the LaTeX equation number to each numbered-equation body.
+    Word gets the number as math text; equation* environments never match."""
+    numbers = iter(equation_numbers)
+
     def replace(match: re.Match[str]) -> str:
         body = match.group("body")
-        label_match = re.search(r"\\label\{(?P<label>eq:[^}]+)\}", body)
-        if label_match is None:
+        number = next(numbers, None)
+        if number is None:
             return match.group(0)
-        label = label_match.group("label")
-        number = labels.get(label)
-        if not number:
-            return match.group(0)
-        body = re.sub(r"\s*\\label\{eq:[^}]+\}", "", body).rstrip()
-        if r"\text{" not in body[-80:]:
+        body = re.sub(r"\s*\\label\{[^}]+\}", "", body).rstrip()
+        if re.search(r"\\text\{\([^()]*\)\}\s*$", body) is None:
             body = f"{body} \\qquad \\text{{({number})}}"
         return "\\begin{equation}\n" + body + "\n\\end{equation}"
 
@@ -1233,8 +1245,8 @@ def main() -> None:
 
     flattened_tex = rewrite_figure_extensions(flattened_tex, tex_path.parent)
     front_matter, flattened_tex = extract_front_matter(flattened_tex)
-    labels = build_label_map(flattened_tex)
-    flattened_tex = tag_display_equations(flattened_tex, labels)
+    labels, equation_numbers = build_label_map(flattened_tex)
+    flattened_tex = tag_display_equations(flattened_tex, equation_numbers)
     flattened_tex = resolve_crossrefs(flattened_tex, labels)
     flattened_tex = normalize_latex_for_pandoc(flattened_tex)
     source_counts = count_source_items(flattened_tex)
