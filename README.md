@@ -51,6 +51,7 @@ The Word file lands next to the `.tex` (`main.docx`). Useful options:
 | `--resource-path DIR` | Extra folder to search for figures (repeatable). |
 | `--font NAME` | Body font (default Times New Roman). |
 | `--font-size N` | Body font size in points (default 12). |
+| `--table-font-size N` | Table-body font size in points (default 10). |
 | `--margin N` | Page margin in inches (default 1.0). |
 | `--line-spacing N` | Body line spacing (default 1.5). |
 | `--no-validate` | Skip the source-vs-DOCX validation. |
@@ -66,9 +67,12 @@ friends) and knows how to handle:
 - **Multi-file documents** — `\input` and `\include` are flattened recursively.
 - **Citations** — natbib commands (`\citep`, `\citet`, ...) are resolved with
   Pandoc's citeproc. The `.bib` file is auto-detected from
-  `\bibliography{...}` in your sources, relative to the root `.tex`.
+  `\bibliography{...}` in your sources, relative to the root `.tex`. Multiple
+  undated works by the same author receive citeproc's `n.d.a`, `n.d.b`, ...
+  suffixes.
 - **Tables** — booktabs, threeparttable, and longtable, restyled in Word with
-  a restrained booktabs look (top/bottom rules, header rule, no vertical lines).
+  a restrained booktabs look (top/bottom rules, header rule, no interior or
+  vertical lines). Table notes preserve `\small` and `\footnotesize` sizing.
 - **Appendices** — `\appendix` switches section numbering to letters
   (A, B, ...) and prefixes table/figure/equation numbers accordingly
   (Table A.1, Figure B.2), matching standard LaTeX behavior.

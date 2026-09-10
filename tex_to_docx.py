@@ -20,18 +20,22 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-NS = {"w": W_NS}
+M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+NS = {"w": W_NS, "m": M_NS}
 ET.register_namespace("w", W_NS)
+ET.register_namespace("m", M_NS)
 
 INPUT_RE = re.compile(r"(?P<prefix>^[ \t]*)\\(?P<cmd>input|include)\{(?P<path>[^}]+)\}", re.MULTILINE)
 TABLE_RE = re.compile(r"\\begin\{table\}")
@@ -58,10 +62,18 @@ CITATION_RE = re.compile(
 BIBLIOGRAPHY_RE = re.compile(r"\\bibliography\{(?P<names>[^}]+)\}")
 ANY_CITE_RE = re.compile(r"\\cite[a-z]*(?:\[[^\]]*\]){0,2}\{")
 UNRESOLVED_CITATION_RE = re.compile(r"\[@[A-Za-z0-9_][^\]]*\]")
+TABLE_NOTE_MARKER_RE = re.compile(
+    r"TEX2DOCX_TABLE_NOTE_(?P<size>TINY|SCRIPTSIZE|FOOTNOTESIZE|SMALL|NORMALSIZE)"
+)
+TABLE_NOTE_END_MARKER = "TEX2DOCX_TABLE_NOTE_END"
 
 
 def qn(tag: str) -> str:
     return f"{{{W_NS}}}{tag}"
+
+
+def mqn(tag: str) -> str:
+    return f"{{{M_NS}}}{tag}"
 
 
 def require_tool(name: str) -> str:
@@ -135,6 +147,74 @@ def find_bibliographies(flattened_tex: str, base_dir: Path) -> list[Path]:
                 elif not candidate.exists():
                     print(f"[tex_to_docx] warning: declared bibliography not found: {candidate}")
     return paths
+
+
+def csl_date_is_empty(value: object) -> bool:
+    """Return True only for structurally empty CSL date objects."""
+    if not isinstance(value, dict):
+        return False
+    for key, component in value.items():
+        if key == "date-parts":
+            continue
+        if component not in (None, "", [], {}):
+            return False
+    parts = value.get("date-parts")
+    if parts is None:
+        return not value
+    return isinstance(parts, list) and all(
+        isinstance(part, list)
+        and all(component in (None, "") for component in part)
+        for part in parts
+    )
+
+
+def strip_empty_issued_dates(entries: list[object]) -> int:
+    """Remove empty issued fields so citeproc can disambiguate undated works."""
+    stripped = 0
+    for entry in entries:
+        if (
+            isinstance(entry, dict)
+            and "issued" in entry
+            and csl_date_is_empty(entry["issued"])
+        ):
+            del entry["issued"]
+            stripped += 1
+    return stripped
+
+
+def prepare_citeproc_bibliographies(
+    bibliographies: list[Path],
+    work_dir: Path,
+) -> list[Path]:
+    """Convert BibTeX to CSL JSON and repair Pandoc's empty n.d. dates."""
+    prepared: list[Path] = []
+    for index, bibliography in enumerate(bibliographies, start=1):
+        output = work_dir / f"bibliography-{index}.json"
+        run(
+            [
+                "pandoc",
+                str(bibliography.resolve()),
+                "--from",
+                "bibtex",
+                "--to",
+                "csljson",
+                "--output",
+                str(output.resolve()),
+            ],
+            cwd=work_dir,
+        )
+        entries = json.loads(output.read_text(encoding="utf-8"))
+        if not isinstance(entries, list):
+            raise SystemExit(
+                f"Unexpected CSL JSON generated from bibliography: {bibliography}"
+            )
+        strip_empty_issued_dates(entries)
+        output.write_text(
+            json.dumps(entries, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        prepared.append(output)
+    return prepared
 
 
 def resolve_tex_include(include_name: str, base_dir: Path) -> Path | None:
@@ -552,15 +632,25 @@ def normalize_latex_for_pandoc(tex: str) -> str:
     """Simplify table constructs that Pandoc's LaTeX reader otherwise leaves raw."""
     tex = strip_docx_irrelevant_latex(tex)
     tex = rewrite_paragraph_headings(tex)
+    tex = rewrite_captions_for_docx(tex)
     tex = rewrite_appendix_headings(tex)
     tex = rewrite_bibliography_placeholder(tex)
-    tex = rewrite_captions_for_docx(tex)
+    tex = re.sub(
+        r"\\begin\{tablenotes\}(?:\[[^\]]*\])?\s*"
+        r"(?:\\(?P<size>tiny|scriptsize|footnotesize|small|normalsize)\b)?",
+        lambda match: (
+            r"\par "
+            + "TEX2DOCX_TABLE_NOTE_"
+            + (match.group("size") or "footnotesize").upper()
+            + " "
+        ),
+        tex,
+    )
+    tex = re.sub(r"\\addlinespace(?:\[[^\]]*\])?", "", tex)
     replacements = {
         r"\begin{threeparttable}": "",
         r"\end{threeparttable}": "",
-        r"\begin{tablenotes}\small": r"\par\smallskip\noindent\footnotesize",
-        r"\begin{tablenotes}": r"\par\smallskip\noindent\footnotesize",
-        r"\end{tablenotes}": r"\par\normalsize",
+        r"\end{tablenotes}": f" {TABLE_NOTE_END_MARKER} \\par\\normalsize",
         r"\smallskip": "",
     }
     for old, new in replacements.items():
@@ -913,7 +1003,13 @@ def patch_styles(styles_xml: bytes, *, font: str, font_size_pt: int, line_twips:
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def patch_document(document_xml: bytes, *, margin_twips: int) -> bytes:
+def patch_document(
+    document_xml: bytes,
+    *,
+    margin_twips: int,
+    font_size_pt: int = 12,
+    table_font_size_pt: int = 10,
+) -> bytes:
     root = ET.fromstring(document_xml)
     body = root.find("w:body", NS)
     if body is None:
@@ -926,7 +1022,9 @@ def patch_document(document_xml: bytes, *, margin_twips: int) -> bytes:
         page_margin = ET.SubElement(sect_pr, qn("pgMar"))
     for side in ("top", "right", "bottom", "left"):
         set_attr(page_margin, side, str(margin_twips))
-    patch_tables(root)
+    patch_tables(root, font_size_pt=table_font_size_pt)
+    patch_table_notes(root, body_font_size_pt=font_size_pt)
+    patch_pandoc_underbraces(root)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
@@ -939,8 +1037,42 @@ def border_element(name: str, value: str = "single", size: str = "8") -> ET.Elem
     return border
 
 
-def patch_tables(root: ET.Element) -> None:
+def patch_pandoc_underbraces(root: ET.Element) -> int:
+    """Turn Pandoc's literal underbrace limit into Word's native groupChr."""
+    replaced = 0
+    for outer in root.findall(".//m:limLow", NS):
+        outer_base = outer.find("m:e", NS)
+        if outer_base is None or len(outer_base) != 1:
+            continue
+        inner = outer_base[0]
+        if inner.tag != mqn("limLow"):
+            continue
+        inner_children = list(inner)
+        if [child.tag for child in inner_children] != [mqn("e"), mqn("lim")]:
+            continue
+        operand, limit = inner_children
+        if len(limit) != 1 or limit[0].tag != mqn("r"):
+            continue
+        limit_run = limit[0]
+        if any(child.tag not in {mqn("rPr"), mqn("t")} for child in limit_run):
+            continue
+        limit_text = limit_run.findall("m:t", NS)
+        if len(limit_text) != 1 or (limit_text[0].text or "").strip() != "⏟":
+            continue
+
+        group = ET.Element(mqn("groupChr"))
+        ET.SubElement(group, mqn("groupChrPr"))
+        inner.remove(operand)
+        group.append(operand)
+        outer_base.remove(inner)
+        outer_base.append(group)
+        replaced += 1
+    return replaced
+
+
+def patch_tables(root: ET.Element, *, font_size_pt: int = 10) -> None:
     """Give Pandoc tables a restrained booktabs-like Word treatment."""
+    half_points = str(font_size_pt * 2)
     for table in root.findall(".//w:tbl", NS):
         tbl_pr = table.find("w:tblPr", NS)
         if tbl_pr is None:
@@ -968,7 +1100,7 @@ def patch_tables(root: ET.Element) -> None:
                 border_element("left", value="nil"),
                 border_element("bottom", size="12"),
                 border_element("right", value="nil"),
-                border_element("insideH", size="4"),
+                border_element("insideH", value="nil"),
                 border_element("insideV", value="nil"),
             ]
         )
@@ -994,14 +1126,77 @@ def patch_tables(root: ET.Element) -> None:
 
         for paragraph in table.findall(".//w:p", NS):
             ppr = ensure_child(paragraph, "pPr")
+            set_attr(ensure_child(ppr, "ind"), "firstLine", "0")
             spacing = ensure_child(ppr, "spacing")
             set_attr(spacing, "line", "240")
             set_attr(spacing, "lineRule", "auto")
             set_attr(spacing, "after", "0")
             for run in paragraph.findall("w:r", NS):
                 rpr = ensure_child(run, "rPr")
-                set_attr(ensure_child(rpr, "sz"), "val", "20")
-                set_attr(ensure_child(rpr, "szCs"), "val", "20")
+                set_attr(ensure_child(rpr, "sz"), "val", half_points)
+                set_attr(ensure_child(rpr, "szCs"), "val", half_points)
+
+
+def remove_paragraph_marker(paragraph: ET.Element, marker: str) -> bool:
+    """Remove a marker even when Word has split it across text runs."""
+    nodes = paragraph.findall(".//w:t", NS)
+    full_text = "".join(node.text or "" for node in nodes)
+    marker_start = full_text.find(marker)
+    if marker_start < 0:
+        return False
+    marker_end = marker_start + len(marker)
+    if marker_start > 0 and full_text[marker_start - 1] == " ":
+        marker_start -= 1
+    if marker_end < len(full_text) and full_text[marker_end] == " ":
+        marker_end += 1
+    offset = 0
+    for node in nodes:
+        node_text = node.text or ""
+        node_end = offset + len(node_text)
+        overlap_start = max(marker_start, offset)
+        overlap_end = min(marker_end, node_end)
+        if overlap_start < overlap_end:
+            local_start = overlap_start - offset
+            local_end = overlap_end - offset
+            node.text = node_text[:local_start] + node_text[local_end:]
+        offset = node_end
+    return True
+
+
+def patch_table_notes(root: ET.Element, *, body_font_size_pt: int) -> None:
+    """Remove table-note sentinels and preserve their LaTeX relative sizes."""
+    point_sizes = {
+        "TINY": max(1, body_font_size_pt - 5),
+        "SCRIPTSIZE": max(1, body_font_size_pt - 4),
+        "FOOTNOTESIZE": max(1, body_font_size_pt - 2),
+        "SMALL": max(1, body_font_size_pt - 1),
+        "NORMALSIZE": body_font_size_pt,
+    }
+    active_size: str | None = None
+    for paragraph in root.findall(".//w:p", NS):
+        text = "".join(node.text or "" for node in paragraph.findall(".//w:t", NS))
+        marker_match = TABLE_NOTE_MARKER_RE.search(text)
+        if marker_match is not None:
+            active_size = marker_match.group("size")
+            remove_paragraph_marker(paragraph, marker_match.group(0))
+        has_end_marker = TABLE_NOTE_END_MARKER in text
+        if has_end_marker:
+            remove_paragraph_marker(paragraph, TABLE_NOTE_END_MARKER)
+        if active_size is None:
+            continue
+        ppr = ensure_child(paragraph, "pPr")
+        set_attr(ensure_child(ppr, "ind"), "firstLine", "0")
+        spacing = ensure_child(ppr, "spacing")
+        set_attr(spacing, "line", "240")
+        set_attr(spacing, "lineRule", "auto")
+        set_attr(spacing, "after", "0")
+        half_points = str(point_sizes[active_size] * 2)
+        for run in paragraph.findall(".//w:r", NS):
+            rpr = ensure_child(run, "rPr")
+            set_attr(ensure_child(rpr, "sz"), "val", half_points)
+            set_attr(ensure_child(rpr, "szCs"), "val", half_points)
+        if has_end_marker:
+            active_size = None
 
 
 def patch_docx_layout(
@@ -1011,6 +1206,7 @@ def patch_docx_layout(
     font_size_pt: int = 12,
     margin_inches: float = 1.0,
     line_spacing: float = 1.5,
+    table_font_size_pt: int = 10,
 ) -> None:
     """Patch Normal-style typography and page margins in a DOCX archive."""
     margin_twips = int(round(margin_inches * 1440))
@@ -1023,7 +1219,12 @@ def patch_docx_layout(
             if item.filename == "word/styles.xml":
                 data = patch_styles(data, font=font, font_size_pt=font_size_pt, line_twips=line_twips)
             elif item.filename == "word/document.xml":
-                data = patch_document(data, margin_twips=margin_twips)
+                data = patch_document(
+                    data,
+                    margin_twips=margin_twips,
+                    font_size_pt=font_size_pt,
+                    table_font_size_pt=table_font_size_pt,
+                )
             zout.writestr(item, data)
     shutil.move(str(patched), docx_path)
 
@@ -1188,6 +1389,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--font", default="Times New Roman", help="Word body font.")
     parser.add_argument("--font-size", type=int, default=12, help="Word body font size in points.")
+    parser.add_argument(
+        "--table-font-size",
+        type=int,
+        default=10,
+        help="Word table-body font size in points.",
+    )
     parser.add_argument("--margin", type=float, default=1.0, help="Page margin in inches.")
     parser.add_argument("--line-spacing", type=float, default=1.5, help="Body line spacing.")
     parser.add_argument("--rebuild-reference", action="store_true", help="Recreate the reference DOCX.")
@@ -1252,13 +1459,23 @@ def main() -> None:
     source_counts = count_source_items(flattened_tex)
     flattened_path.write_text(flattened_tex, encoding="utf-8")
     markdown_path = tex_path.with_name(f"_{tex_path.stem}_flattened.md")
+    citeproc_temp_dir = None
     try:
+        citeproc_bibliographies = bibliographies
+        if bibliographies:
+            citeproc_temp_dir = tempfile.TemporaryDirectory(
+                prefix=f"_{tex_path.stem}_citeproc_",
+            )
+            citeproc_bibliographies = prepare_citeproc_bibliographies(
+                bibliographies,
+                Path(citeproc_temp_dir.name),
+            )
         if args.direct:
             command = pandoc_command(
                 flattened_path,
                 output_path,
                 reference_docx,
-                bibliographies,
+                citeproc_bibliographies,
                 resource_paths,
                 standalone=not args.no_standalone,
             )
@@ -1280,7 +1497,7 @@ def main() -> None:
                     markdown_path,
                     output_path,
                     reference_docx,
-                    bibliographies,
+                    citeproc_bibliographies,
                     resource_paths,
                     standalone=not args.no_standalone,
                 ),
@@ -1292,6 +1509,7 @@ def main() -> None:
             font_size_pt=args.font_size,
             margin_inches=args.margin,
             line_spacing=args.line_spacing,
+            table_font_size_pt=args.table_font_size,
         )
         if not args.no_validate:
             validate_docx(source_counts, count_docx_items(output_path))
@@ -1299,6 +1517,8 @@ def main() -> None:
         if not args.keep_intermediate:
             flattened_path.unlink(missing_ok=True)
             markdown_path.unlink(missing_ok=True)
+        if citeproc_temp_dir is not None:
+            citeproc_temp_dir.cleanup()
     print(f"[tex_to_docx] wrote {output_path}")
 
 
